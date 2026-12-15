@@ -1373,7 +1373,63 @@ public partial class AutoFarmWindow : Window
 
     // ---- the two corner switches -------------------------------------------
 
-    /// <summary>Human simulator: pace the dispatches like a person playing.</summary>
+    /// <summary>Fill enabled slots with the highest-level available heroes and troops up to march capacity.</summary>
+    private void AutoAssign_Click(object? sender, RoutedEventArgs e)
+    {
+        var account = _account;
+        if (account is null || !account.HasFarmRoster || account.FarmHeroes.Count == 0 || account.FarmArmy.Count == 0)
+        {
+            SetStatus(Localizer.Instance["AutoFarmAutoAssignUnavailable"], "warn");
+            return;
+        }
+
+        var availableHeroes = account.FarmHeroes
+            .OrderByDescending(hero => hero.Level)
+            .ThenByDescending(hero => hero.Awakened)
+            .ToList();
+        var remainingTroops = account.FarmArmy.ToDictionary(troop => troop.Id, troop => troop.Count);
+        var troopRows = account.FarmArmy
+            .Where(troop => troop.Load > 0 && troop.Count > 0)
+            .OrderByDescending(troop => troop.Load)
+            .ToArray();
+        var capacity = MarchCapacity();
+        var assigned = 0;
+
+        for (var index = 0; index < SlotCount(); index++)
+        {
+            var slot = Plan.Slots[index];
+            if (!slot.Enabled || availableHeroes.Count == 0)
+                continue;
+
+            var hero = availableHeroes[0];
+            var troop = troopRows.FirstOrDefault(row => remainingTroops.GetValueOrDefault(row.Id) > 0);
+            if (troop is null)
+                break;
+
+            var troopCount = remainingTroops[troop.Id];
+            if (capacity > 0)
+                troopCount = Math.Min(troopCount, capacity / troop.Load);
+            troopCount = Math.Min(troopCount, uint.MaxValue);
+            if (troopCount == 0)
+                continue;
+
+            availableHeroes.RemoveAt(0);
+            remainingTroops[troop.Id] -= troopCount;
+            slot.Hero1 = hero.Id;
+            slot.Hero2 = 0;
+            slot.VehicleId = 0;
+            slot.TroopId = troop.Id;
+            slot.TroopCount = troopCount;
+            slot.TargetPercent = 100;
+            assigned++;
+        }
+
+        RefreshAllSlots();
+        ScheduleSave();
+        SetStatus(Localizer.Instance.Format("AutoFarmAutoAssignDone", assigned), assigned > 0 ? "success" : "warn");
+    }
+
+    /// <summary>Choose whether a return pause may extend beyond the normal 10–20 second range.</summary>
     private void HumanSimChanged(object? sender, RoutedEventArgs e)
     {
         if (_building)

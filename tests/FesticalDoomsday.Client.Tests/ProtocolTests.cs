@@ -261,6 +261,94 @@ public class ProtocolTests
     }
 
     [Fact]
+    public void CityGrowthPlanner_PrioritizesRequestedBuildingWhenMultipleAreReady()
+    {
+        var city = new CityInfoSnapshot
+        {
+            CityKnown = true,
+            QueueKnown = true,
+            Buildings =
+            [
+                new CityBuildingInfo(1, 1001, 8, 0, 0),
+                new CityBuildingInfo(2, 1002, 8, 0, 0)
+            ]
+        };
+        var catalog = new CityGrowthCatalog(1,
+        [
+            new CityBuildingLevelRule(1001, 9, 0, [new CityResourceRequirement(1, 3, 10)], [], 300, "building_1001"),
+            new CityBuildingLevelRule(1002, 9, 0, [new CityResourceRequirement(1, 3, 10)], [], 300, "building_1002")
+        ], new Dictionary<uint, string> { [3] = "food" });
+
+        var recommendation = CityGrowthPlanner.RecommendNext(
+            city, new CityResourceBalances(100, 0, 0, 0), catalog, priorityBuildingId: 1002);
+
+        Assert.NotNull(recommendation);
+        Assert.Equal((uint)1002, recommendation.BuildingId);
+    }
+
+    [Fact]
+    public void CityGrowthPlanner_SkipsUpgradeOnServerCodeOrThreeConsecutiveFailures()
+    {
+        Assert.True(CityGrowthPlanner.ShouldSkipUpgradeForRun(5206, 1));
+        Assert.False(CityGrowthPlanner.ShouldSkipUpgradeForRun(5300, 2));
+        Assert.True(CityGrowthPlanner.ShouldSkipUpgradeForRun(5300, 3));
+    }
+
+    [Fact]
+    public void CityGrowthPlanner_SkipsFailedBuildingAndRecommendsOtherReadyBuilding()
+    {
+        var city = new CityInfoSnapshot
+        {
+            CityKnown = true,
+            QueueKnown = true,
+            Buildings =
+            [
+                new CityBuildingInfo(1, 1001, 8, 0, 0),
+                new CityBuildingInfo(2, 1002, 8, 0, 0)
+            ]
+        };
+        var catalog = new CityGrowthCatalog(1,
+        [
+            new CityBuildingLevelRule(1001, 9, 0, [new CityResourceRequirement(1, 3, 10)], [], 300, "building_1001"),
+            new CityBuildingLevelRule(1002, 9, 0, [new CityResourceRequirement(1, 3, 10)], [], 300, "building_1002")
+        ], new Dictionary<uint, string> { [3] = "food" });
+
+        var recommendation = CityGrowthPlanner.RecommendNext(
+            city, new CityResourceBalances(100, 0, 0, 0), catalog, skippedBuildingTypes: new HashSet<uint> { 1002 });
+
+        Assert.NotNull(recommendation);
+        Assert.Equal((uint)1001, recommendation.BuildingId);
+        Assert.Equal("ready", recommendation.Status);
+    }
+
+    [Fact]
+    public void CityGrowthPlanner_SkipsCandidatesDependingOnSkippedBuilding()
+    {
+        var city = new CityInfoSnapshot
+        {
+            CityKnown = true,
+            QueueKnown = true,
+            Buildings =
+            [
+                new CityBuildingInfo(1, 1001, 8, 0, 0),
+                new CityBuildingInfo(2, 1003, 8, 0, 0)
+            ]
+        };
+        var catalog = new CityGrowthCatalog(1,
+        [
+            new CityBuildingLevelRule(1001, 9, 0, [], [new CityBuildingRequirement(1002, 1)], 300, "building_1001"),
+            new CityBuildingLevelRule(1003, 9, 0, [new CityResourceRequirement(1, 3, 10)], [], 300, "building_1003")
+        ], new Dictionary<uint, string> { [3] = "food" });
+
+        var recommendation = CityGrowthPlanner.RecommendNext(
+            city, new CityResourceBalances(100, 0, 0, 0), catalog, skippedBuildingTypes: new HashSet<uint> { 1002 });
+
+        Assert.NotNull(recommendation);
+        Assert.Equal((uint)1003, recommendation.BuildingId);
+        Assert.Equal("ready", recommendation.Status);
+    }
+
+    [Fact]
     public void CityGrowthPlanner_ReportsResourceDeficitWithoutSendingAnything()
     {
         var city = new CityInfoSnapshot
@@ -292,6 +380,21 @@ public class ProtocolTests
 
         Assert.Throws<InvalidDataException>(() => new CityGrowthCatalog(1,
             [duplicate, duplicate], new Dictionary<uint, string>()));
+    }
+
+    [Fact]
+    public void CityGrowthCatalog_AcceptsSameRequirementsWithDifferentConstructionTimes()
+    {
+        var catalog = new CityGrowthCatalog(1,
+        [
+            new CityBuildingLevelRule(1031, 1, 0,
+                [new CityResourceRequirement(1, 3, 400), new CityResourceRequirement(1, 4, 400)], [], 2, "city_name1031"),
+            new CityBuildingLevelRule(1031, 1, 2,
+                [new CityResourceRequirement(1, 3, 400), new CityResourceRequirement(1, 4, 400)], [], 0, "city_name1031")
+        ], new Dictionary<uint, string> { [3] = "food", [4] = "wood" });
+
+        Assert.False(catalog.HasAmbiguousVariants(1031, 1));
+        Assert.Equal(2UL, catalog.Find(1031, 1)!.TimeSeconds);
     }
 
     [Fact]

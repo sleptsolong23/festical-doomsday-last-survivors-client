@@ -49,10 +49,10 @@ public sealed class AutoFarmSettings
     public bool Enabled { get; set; }
 
     /// <summary>
-    /// The human simulator: after every march returns, the next dispatch waits
-    /// a random 5–30 s, so the account's rhythm looks like a person playing.
+    /// After a march returns, wait a random 10–60 seconds before dispatching
+    /// again. A shorter 10–20 second return pause is used when this is off.
     /// </summary>
-    public bool HumanSimulate { get; set; }
+    public bool HumanSimulate { get; set; } = true;
 
     /// <summary>
     /// Developer Mode: the panel shows every march event in detail (dispatch,

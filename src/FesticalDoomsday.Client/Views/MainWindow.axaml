@@ -128,11 +128,26 @@
                                        Foreground="{StaticResource MutedStrongBrush}" FontSize="11.5"
                                        VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
                         </Border>
-                        <Grid ColumnDefinitions="*,8,*" Margin="0,10,0,0">
+                        <Grid RowDefinitions="Auto,8,Auto,8,Auto" ColumnDefinitions="*,8,*" Margin="0,10,0,0">
                             <Button x:Name="ConnectButton" Grid.Column="0" HorizontalAlignment="Stretch"
                                     Click="Connect_Click" />
                             <Button x:Name="DisconnectAll" Grid.Column="2" HorizontalAlignment="Stretch"
                                     Classes="danger" Click="DisconnectAll_Click" />
+                            <Button x:Name="AutoReconnectButton" Grid.Row="2" Grid.Column="0"
+                                    Classes="secondary" HorizontalAlignment="Stretch"
+                                    Content="{loc:Loc Key=AutoReconnect}" Click="AutoReconnect_Click"
+                                    ToolTip.Tip="{loc:Loc Key=AutoReconnectTip}"
+                                    AutomationProperties.Name="{loc:Loc Key=AutoReconnect}" />
+                            <Button x:Name="RecallAllFarmButton" Grid.Row="2" Grid.Column="2"
+                                    Classes="secondary" HorizontalAlignment="Stretch"
+                                    Content="{loc:Loc Key=FarmRecallAll}" Click="RecallAllFarm_Click"
+                                    ToolTip.Tip="{loc:Loc Key=FarmRecallAllTip}"
+                                    AutomationProperties.Name="{loc:Loc Key=FarmRecallAll}" />
+                            <Button x:Name="BulkTransportButton" Grid.Row="4" Grid.ColumnSpan="3"
+                                    Classes="secondary" HorizontalAlignment="Stretch"
+                                    Content="{loc:Loc Key=BulkTransportTitle}" Click="BulkTransport_Click"
+                                    ToolTip.Tip="{loc:Loc Key=BulkTransportTip}"
+                                    AutomationProperties.Name="{loc:Loc Key=BulkTransportTitle}" />
                         </Grid>
                     </StackPanel>
 
@@ -211,6 +226,8 @@
                     <ColumnDefinition Width="Auto" />
                     <ColumnDefinition Width="Auto" />
                     <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="Auto" />
                 </Grid.ColumnDefinitions>
                 <TextBlock Classes="sectionTitle" Text="{loc:Loc Key=AccountsTitle}" VerticalAlignment="Center" />
                 <TextBlock x:Name="AccountsSummary" Grid.Column="1" Classes="caption" Margin="12,1,0,0"
@@ -275,7 +292,7 @@
                         ToolTip.Tip="{loc:Loc Key=BuildCaptureTip}" />
                 <Button Grid.Column="9" Content="{loc:Loc Key=ImportAccounts}"
                         Click="ImportAccount_Click" ToolTip.Tip="{loc:Loc Key=ImportAccountsTip}" />
-            </Grid>
+                </Grid>
 
             <Grid Grid.Row="1">
                 <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">

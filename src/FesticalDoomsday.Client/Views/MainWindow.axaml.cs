@@ -65,6 +65,9 @@ public partial class MainWindow : Window
     private bool _autoBountyEnabled;
     private bool _autoRefineryEnabled;
     private bool _autoFarmEnabled;
+    private bool _autoReconnectEnabled;
+    private readonly HashSet<string> _autoReconnectAccounts = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _autoReconnectSuppressedAccounts = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>All Refinery steps on — the mode the toolbar Auto Refinery toggle starts.</summary>
     private const string DefaultRefineryMode = "plant=1;harvest=1;levelup=1";
@@ -144,6 +147,7 @@ public partial class MainWindow : Window
             {
                 // The log mirror must never block shutdown.
             }
+            _autoReconnectEnabled = false;
             foreach (var account in _accounts.ToList())
                 account.ConnectionAttempt?.TrySetResult(false);
             _memoryTimer.Stop();
@@ -230,6 +234,7 @@ public partial class MainWindow : Window
             return;
         }
 
+        _autoReconnectSuppressedAccounts.Remove(account.CapturePath);
         _ = ConnectAccountAsync(account, GetCustomServerHostForConnection());
     }
 
@@ -847,7 +852,38 @@ public partial class MainWindow : Window
         }
     }
 
-    /// <summary>The form asks for the limits of the receiver it shows.</summary>
+    /// <summary>Ask every connected account to send its maximum legal shipment to the selected receiver.</summary>
+    private async void BulkTransport_Click(object? sender, RoutedEventArgs e)
+    {
+        var connected = _accounts.Where(account => account.IsConnected).ToArray();
+        if (connected.Length == 0)
+        {
+            AddLog(Localize("Connect at least one account before sending resources.",
+                "برای ارسال منابع، ابتدا حداقل یک اکانت را وصل کن."), "warn");
+            return;
+        }
+
+        var request = await BulkTransportDialog.ShowAsync(this);
+        if (request is null)
+            return;
+
+        var queued = 0;
+        foreach (var account in connected)
+        {
+            if (TrySendToBackend(account, new
+                {
+                    action = "transport_send_max",
+                    account = account.CapturePath,
+                    target_id = request.TargetPlayerId,
+                    sub_type = request.ResourceSubType
+                }))
+                queued++;
+        }
+
+        AddLog(Localize($"Checking transport eligibility on {queued} connected account(s).",
+            $"در حال بررسی امکان ارسال از {queued} اکانت متصل."), queued > 0 ? "info" : "warn");
+    }
+
     private void RequestTransportCapacity(AccountSession account, ulong targetId)
     {
         if (!account.IsConnected)
@@ -982,6 +1018,7 @@ public partial class MainWindow : Window
 
     private void DisconnectAccount(AccountSession account)
     {
+        _autoReconnectSuppressedAccounts.Add(account.CapturePath);
         if (_bridge is { IsRunning: true })
             TrySendToBackend(account, new { action = "disconnect", account = account.CapturePath });
         CloseWindowsForAccount(account);
@@ -996,6 +1033,7 @@ public partial class MainWindow : Window
         if (account.IsConnecting)
             return false;
 
+        _autoReconnectSuppressedAccounts.Remove(account.CapturePath);
         account.IsConnecting = true;
         account.ResetBountyTickets();
         var attempt = new TaskCompletionSource<bool>(
@@ -1056,6 +1094,33 @@ public partial class MainWindow : Window
                 account.ConnectionAttempt = null;
             RefreshUi();
             EnableAllianceHelpForConnectedAccounts();
+        }
+    }
+
+    private async Task AutoReconnectAccountAsync(AccountSession account)
+    {
+        if (!_autoReconnectAccounts.Add(account.CapturePath))
+            return;
+
+        try
+        {
+            while (!_windowClosed && _autoReconnectEnabled && _accounts.Contains(account) &&
+                   !_autoReconnectSuppressedAccounts.Contains(account.CapturePath) && !account.IsConnected)
+            {
+                await Task.Delay(TimeSpan.FromSeconds(10));
+                if (_windowClosed || !_autoReconnectEnabled || !_accounts.Contains(account) ||
+                    _autoReconnectSuppressedAccounts.Contains(account.CapturePath) || account.IsConnected)
+                    return;
+
+                AddLog(Localize($"{account.Name}: retrying the dropped connection.",
+                    $"{account.Name}: تلاش دوباره برای اتصال."), "info");
+                if (await ConnectAccountAsync(account, GetCustomServerHostForConnection()))
+                    return;
+            }
+        }
+        finally
+        {
+            _autoReconnectAccounts.Remove(account.CapturePath);
         }
     }
 
@@ -1456,6 +1521,12 @@ public partial class MainWindow : Window
             ? FindBrush("AccentBrush")
             : FindBrush("LineStrongBrush");
 
+        AutoReconnectButton.IsEnabled = _accounts.Count > 0;
+        AutoReconnectButton.Classes.Set("active", _autoReconnectEnabled);
+        AutoReconnectButton.Content = Localizer.Instance[
+            _autoReconnectEnabled ? "AutoReconnectOn" : "AutoReconnect"];
+        RecallAllFarmButton.IsEnabled = connectedAccounts.Length > 0;
+
         AutoBountyButton.IsEnabled = _accounts.Count > 0;
         AutoBountyButton.Classes.Set("active", _autoBountyEnabled);
         AutoBountyButton.Content = Localizer.Instance[
@@ -1737,6 +1808,55 @@ public partial class MainWindow : Window
         account.AutoFarm.Enabled = true;
         SendAutoFarmPlan(account);
         return true;
+    }
+
+    private void AutoReconnect_Click(object? sender, RoutedEventArgs e)
+    {
+        _autoReconnectEnabled = !_autoReconnectEnabled;
+        UpdateControls();
+        var message = Localizer.Instance[_autoReconnectEnabled ? "AutoReconnectOn" : "AutoReconnect"];
+        SetStatus(message, _autoReconnectEnabled ? "success" : "info");
+        AddLog(message, _autoReconnectEnabled ? "success" : "info");
+    }
+
+    private void RecallAllFarm_Click(object? sender, RoutedEventArgs e)
+    {
+        var connected = _accounts.Where(account => account.IsConnected).ToArray();
+        if (connected.Length == 0)
+        {
+            AddLog(Localize("Connect an account before recalling its farm marches.",
+                "برای بازگرداندن اعزام‌های فارم، ابتدا یک اکانت را وصل کن."), "warn");
+            return;
+        }
+
+        _autoFarmEnabled = false;
+        var sent = 0;
+        foreach (var account in _accounts)
+        {
+            var stopRunningFarm = account.IsConnected && (account.FarmRunning || account.AutoFarm.Enabled);
+            account.AutoFarm.Enabled = false;
+            if (!account.IsConnected)
+                continue;
+
+            if (stopRunningFarm)
+            {
+                SendAutoFarmPlan(account);
+                sent++;
+            }
+            else if (TrySendToBackend(account, new
+                     {
+                         action = "farm_recall_all",
+                         account = account.CapturePath
+                     }))
+            {
+                sent++;
+            }
+        }
+
+        UpdateControls();
+        AddLog(Localize($"Auto Farm stopped and return-home ordered for tracked marches on {sent} connected account(s).",
+            $"فارم خودکار متوقف شد و دستور بازگشت برای اعزام‌های ثبت‌شده در {sent} اکانت متصل ارسال شد."),
+            sent > 0 ? "success" : "warn");
     }
 
     private void StartAutoFarm_Click(object? sender, RoutedEventArgs e)
@@ -2302,6 +2422,7 @@ public partial class MainWindow : Window
             switch (type)
             {
                 case "connection":
+                    var wasConnected = account.IsConnected;
                     account.IsConnected = message.TryGetProperty("connected", out var connected) &&
                                          connected.ValueKind == JsonValueKind.True;
                     account.IsConnecting = false;
@@ -2351,6 +2472,12 @@ public partial class MainWindow : Window
                         if (_autoFarmEnabled && account.FarmReady)
                             account.AutoFarm.Enabled = true;
                         SendAutoFarmPlan(account);
+                    }
+                    else if (wasConnected && _autoReconnectEnabled &&
+                             !(GetString(message, "message") ?? string.Empty)
+                             .Contains("Auto Disconnect For Next Farm", StringComparison.OrdinalIgnoreCase))
+                    {
+                        _ = AutoReconnectAccountAsync(account);
                     }
                     break;
                 case "farm_status":

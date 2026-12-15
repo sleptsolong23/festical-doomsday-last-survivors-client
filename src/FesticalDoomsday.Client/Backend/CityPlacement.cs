@@ -10,7 +10,19 @@ namespace FesticalDoomsday.Client.Backend;
 /// </summary>
 public static class CityPlacement
 {
+    public const int TileRejectedErrorCode = 5201;
+    public const int ErrorCodeToSkipBuildingForRun = 5203;
+    public const int MaxConsecutiveTileRejections = 5;
+    public const int MaxCreateFailuresPerBuilding = 10;
     private const int MaxRadius = 80;
+
+    public static bool ShouldSkipAfterTileRejections(int errorCode, int consecutiveRejections) =>
+        errorCode == TileRejectedErrorCode && consecutiveRejections >= MaxConsecutiveTileRejections;
+
+    public static bool ShouldSkipBuildingForRun(int errorCode, int consecutiveTileRejections, int createFailures) =>
+        errorCode == ErrorCodeToSkipBuildingForRun ||
+        ShouldSkipAfterTileRejections(errorCode, consecutiveTileRejections) ||
+        createFailures >= MaxCreateFailuresPerBuilding;
 
     public static (int X, int Y)? FindFreeCoord(
         IReadOnlyList<CityBuildingInfo> buildings,

@@ -78,7 +78,9 @@ public sealed class CityGrowthCatalog
             return variants.FirstOrDefault(rule => rule.AbNumber == selected);
 
         var first = variants[0];
-        return variants.All(rule => EquivalentRules(first, rule)) ? first : null;
+        return variants.All(rule => EquivalentRules(first, rule))
+            ? variants.MaxBy(rule => rule.TimeSeconds)
+            : null;
     }
 
     /// <summary>The highest level the catalog carries for a building (0 when unknown).</summary>
@@ -131,7 +133,6 @@ public sealed class CityGrowthCatalog
     }
 
     private static bool EquivalentRules(CityBuildingLevelRule left, CityBuildingLevelRule right) =>
-        left.TimeSeconds == right.TimeSeconds &&
         left.Resources.SequenceEqual(right.Resources) &&
         left.Buildings.SequenceEqual(right.Buildings);
 }
@@ -168,6 +169,12 @@ public sealed record CityGrowthRecommendation(
 public static class CityGrowthPlanner
 {
     public const uint CastleBuildingType = 1000;
+    public const int ErrorCodeToSkipUpgradeForRun = 5206;
+    public const int MaxConsecutiveUpgradeFailuresPerBuilding = 3;
+
+    public static bool ShouldSkipUpgradeForRun(int errorCode, int consecutiveFailures) =>
+        errorCode == ErrorCodeToSkipUpgradeForRun ||
+        consecutiveFailures >= MaxConsecutiveUpgradeFailuresPerBuilding;
 
     public static bool IsComplete(CityInfoSnapshot city, CityGrowthCatalog catalog)
     {
@@ -190,7 +197,9 @@ public static class CityGrowthPlanner
     public static CityGrowthRecommendation? RecommendNext(
         CityInfoSnapshot city,
         CityResourceBalances resources,
-        CityGrowthCatalog catalog)
+        CityGrowthCatalog catalog,
+        uint? priorityBuildingId = null,
+        IReadOnlySet<uint>? skippedBuildingTypes = null)
     {
         if (city.ErrorCode != 0 || !city.CityKnown || city.Buildings.Count == 0)
             return null;
@@ -220,24 +229,34 @@ public static class CityGrowthPlanner
             : [];
         var targets = buildings.Values
             .Where(building => building.Level < uint.MaxValue && !activeTypes.Contains(building.Type))
-            .OrderBy(building => building.Type == CastleBuildingType ? 0 : 1)
+            .OrderBy(building => building.Type == priorityBuildingId ? 0 : 1)
+            .ThenBy(building => building.Type == CastleBuildingType ? 0 : 1)
             .ThenBy(building => building.Level)
             .ThenBy(building => building.Type)
             .ToList();
+        var skippedTypes = skippedBuildingTypes ?? new HashSet<uint>();
+        var encounteredSkipped = targets.RemoveAll(building => skippedTypes.Contains(building.Type)) > 0;
 
         CityGrowthRecommendation? firstBlocked = null;
         foreach (var target in targets)
         {
             var candidate = Resolve(target.Type, target.Level + 1, target.Type, target.Level + 1,
-                buildings, activeTypes, resources, catalog, new HashSet<(uint, uint)>());
+                buildings, activeTypes, resources, catalog, skippedTypes, new HashSet<(uint, uint)>());
             if (candidate is null)
                 continue;
             if (string.Equals(candidate.Status, "ready", StringComparison.Ordinal))
                 return candidate;
+            if (string.Equals(candidate.Status, "skipped_building", StringComparison.Ordinal))
+            {
+                encounteredSkipped = true;
+                continue;
+            }
             firstBlocked ??= candidate;
         }
 
-        return firstBlocked;
+        return firstBlocked ?? (encounteredSkipped
+            ? Blocked(0, 0, 0, 0, 0, "all_skipped", null, null)
+            : null);
     }
 
     private static CityGrowthRecommendation? Resolve(
@@ -249,13 +268,19 @@ public static class CityGrowthPlanner
         IReadOnlySet<uint> activeTypes,
         CityResourceBalances resources,
         CityGrowthCatalog catalog,
+        IReadOnlySet<uint> skippedBuildingTypes,
         HashSet<(uint BuildingId, uint Level)> visiting)
     {
         if (!buildings.TryGetValue(buildingId, out var building))
-            return Blocked(buildingId, 0, targetLevel, rootBuildingId, rootLevel, "missing_building", null,
-                new CityBuildingRequirement(buildingId, targetLevel));
+            return skippedBuildingTypes.Contains(buildingId)
+                ? Blocked(buildingId, 0, targetLevel, rootBuildingId, rootLevel, "skipped_building", null, null)
+                : Blocked(buildingId, 0, targetLevel, rootBuildingId, rootLevel, "missing_building", null,
+                    new CityBuildingRequirement(buildingId, targetLevel));
         if (building.Level >= targetLevel)
             return null;
+        if (skippedBuildingTypes.Contains(buildingId))
+            return Blocked(buildingId, building.Level, targetLevel, rootBuildingId, rootLevel,
+                "skipped_building", null, null);
         if (activeTypes.Contains(buildingId))
             return Blocked(buildingId, building.Level, building.Level + 1, rootBuildingId, rootLevel,
                 "in_progress", null, null);
@@ -284,11 +309,14 @@ public static class CityGrowthPlanner
             if (currentLevel >= prerequisite.Level)
                 continue;
             if (!buildings.ContainsKey(prerequisite.BuildingId))
-                return Blocked(prerequisite.BuildingId, 0, prerequisite.Level, rootBuildingId, rootLevel,
-                    "missing_building", null, prerequisite);
+                return skippedBuildingTypes.Contains(prerequisite.BuildingId)
+                    ? Blocked(prerequisite.BuildingId, 0, prerequisite.Level, rootBuildingId, rootLevel,
+                        "skipped_building", null, null)
+                    : Blocked(prerequisite.BuildingId, 0, prerequisite.Level, rootBuildingId, rootLevel,
+                        "missing_building", null, prerequisite);
 
             var dependency = Resolve(prerequisite.BuildingId, prerequisite.Level, rootBuildingId, rootLevel,
-                buildings, activeTypes, resources, catalog, visiting);
+                buildings, activeTypes, resources, catalog, skippedBuildingTypes, visiting);
             return dependency ?? Blocked(buildingId, building.Level, nextLevel, rootBuildingId, rootLevel,
                 "missing_building", rule, prerequisite);
         }

@@ -1223,7 +1223,7 @@ internal sealed class BackendService : IDisposable
         private bool _growUpProbePending;
         private double _growUpNextActionAt;
         private int _growUpPlannedVersion = -1;
-        private int _growUpUpgradeFailures;
+        private readonly Dictionary<uint, int> _growUpUpgradeFailuresByBuilding = new();
         private PendingCityUpgrade? _growUpSent;
         private string _growUpLastStatusKey = string.Empty;
         private KingdomBuffInfo? _kingdomBuff;
@@ -1242,7 +1242,10 @@ internal sealed class BackendService : IDisposable
         private bool _growUpUseBagResources;
         private const int HeroNotOwnedErrorCode = 5602;
         private (uint Type, int X, int Y)? _growUpSentCreate;
-        private int _growUpCreateFailures;
+        private readonly Dictionary<uint, int> _growUpCreateFailuresByBuilding = new();
+        private uint _growUpTileRejectionBuildingType;
+        private int _growUpTileRejectionCount;
+        private readonly HashSet<uint> _growUpSkippedBuildingTypes = new();
         private readonly HashSet<(uint BuildingType, int X, int Y)> _growUpRejectedCoords = new();
         private CityBuildingCatalog? _growUpBuildingCatalog;
         private ScienceCatalog? _growUpScienceCatalog;
@@ -1543,10 +1546,12 @@ internal sealed class BackendService : IDisposable
         private readonly Dictionary<int, DateTime> _farmLastIssueUtc = new();
 
         // ---- human simulator ------------------------------------------------
-        /// <summary>The shortest pause the human simulator takes after a return.</summary>
-        private const int HumanSimWaitMinSeconds = 5;
-        /// <summary>The longest pause the human simulator takes after a return.</summary>
-        private const int HumanSimWaitMaxSeconds = 30;
+        /// <summary>The shortest return pause before a slot is sent again.</summary>
+        private const int HumanSimWaitMinSeconds = 10;
+        /// <summary>The longest return pause when Human Simulator is enabled.</summary>
+        private const int HumanSimWaitMaxSeconds = 60;
+        private DateTime _farmNextDispatchAtUtc = DateTime.MinValue;
+        private static readonly TimeSpan FarmInitialClaimLease = TimeSpan.FromMinutes(2);
         /// <summary>
         /// Per slot: the earliest moment the human simulator allows the next
         /// dispatch. Armed when the march resolves as returned (the node freed,
@@ -1558,6 +1563,7 @@ internal sealed class BackendService : IDisposable
         private readonly object _carriageLock = new();
         private readonly Queue<(ulong Target, uint SubType, ulong Amount, ulong TargetEntity)> _carriagePending = new();
         private ulong _capacityQueryTarget;
+        private uint? _capacitySendMaximumSubtype;
 
         // ---- Bounty turntable (the wheel) -----------------------------------
         private readonly object _spinLock = new();
@@ -1720,6 +1726,9 @@ internal sealed class BackendService : IDisposable
                 case "transport_send":
                     SendTransport(command.TargetId, command.SubType, command.Amount);
                     break;
+                case "transport_send_max":
+                    SendMaximumTransport(command.TargetId, command.SubType);
+                    break;
                 case "city_growth_toggle":
                     ToggleCityGrowth();
                     break;
@@ -1770,6 +1779,9 @@ internal sealed class BackendService : IDisposable
                     break;
                 case "farm_recall":
                     RecallFarmMarch(command.SubType.HasValue ? (int)command.SubType.Value : -1);
+                    break;
+                case "farm_recall_all":
+                    RecallAllFarmMarchesOnStop(fromStop: false);
                     break;
                 case "farm_resume":
                     ResumeFarmSlot(command.SubType.HasValue ? (int)command.SubType.Value : -1);
@@ -4443,10 +4455,13 @@ internal sealed class BackendService : IDisposable
                     _growUpProbePending = true;
                     _growUpNextActionAt = 0;
                     _growUpPlannedVersion = -1;
-                    _growUpUpgradeFailures = 0;
+                    _growUpUpgradeFailuresByBuilding.Clear();
+                    _growUpSkippedBuildingTypes.Clear();
                     _growUpSent = null;
                     _growUpSentCreate = null;
-                    _growUpCreateFailures = 0;
+                    _growUpCreateFailuresByBuilding.Clear();
+                    _growUpTileRejectionBuildingType = 0;
+                    _growUpTileRejectionCount = 0;
                     _growUpRejectedCoords.Clear();
                     _growUpResearchNextAt = 0;
                     _growUpResearchFailures = 0;
@@ -4851,7 +4866,25 @@ internal sealed class BackendService : IDisposable
                 }
 
                 var balances = new CityResourceBalances(player.Food, player.Wood, player.Steel, player.Oil);
-                var recommendation = CityGrowthPlanner.RecommendNext(planningSnapshot, balances, catalog);
+                HashSet<uint> skippedBuildingTypes;
+                lock (_growUpLock)
+                    skippedBuildingTypes = new HashSet<uint>(_growUpSkippedBuildingTypes);
+
+                var tradingPost = planningSnapshot.Buildings
+                    .Where(building => building.Type == Protocol.TradingPostBuildingType)
+                    .OrderByDescending(building => building.Level)
+                    .FirstOrDefault();
+                if (tradingPost is null && planningSnapshot.QueueKnown &&
+                    !skippedBuildingTypes.Contains(Protocol.TradingPostBuildingType))
+                {
+                    TrySendGrowCreate(game,
+                        new CityBuildingRequirement(Protocol.TradingPostBuildingType, 1),
+                        planningSnapshot, catalog, balances);
+                    return;
+                }
+
+                var recommendation = CityGrowthPlanner.RecommendNext(
+                    planningSnapshot, balances, catalog, Protocol.TradingPostBuildingType, skippedBuildingTypes);
                 if (recommendation is null)
                 {
                     if (works.Length > 0)
@@ -4903,6 +4936,7 @@ internal sealed class BackendService : IDisposable
                     }
 
                     if (science is not null &&
+                        !skippedBuildingTypes.Contains(science.LabBuildingId) &&
                         !planningSnapshot.Buildings.Any(building => building.Type == science.LabBuildingId))
                     {
                         TrySendGrowCreate(game,
@@ -4952,6 +4986,12 @@ internal sealed class BackendService : IDisposable
                         TrySendGrowCreate(game, missing, planningSnapshot, catalog, balances);
                         break;
                     }
+                    case "all_skipped":
+                        ScheduleGrowUp(60);
+                        EmitGrowUpState(true, "skipped_buildings",
+                            "All remaining city upgrades depend on buildings skipped during this GrowUP run. " +
+                            "Other available upgrades are complete; restart GrowUP to retry skipped buildings.");
+                        break;
                     case "queue_unknown":
                         ScheduleGrowUp(10);
                         EmitGrowUpState(true, "waiting",
@@ -5370,7 +5410,6 @@ internal sealed class BackendService : IDisposable
                     queueIndex,
                     recommendation.Rule,
                     Monotonic.Now);
-                _growUpUpgradeFailures = 0;
             }
 
             var bonus = CurrentConstructionBonus();
@@ -5539,37 +5578,83 @@ internal sealed class BackendService : IDisposable
             if (reply.ErrorCode == 0)
             {
                 lock (_growUpLock)
-                    _growUpCreateFailures = 0;
+                {
+                    _growUpCreateFailuresByBuilding.Remove(reply.BuildingType);
+                    _growUpTileRejectionBuildingType = 0;
+                    _growUpTileRejectionCount = 0;
+                }
                 Log($"The server accepted the placement of {name}.");
                 ScheduleGrowUp(10);
                 return;
             }
 
             int failures;
+            int tileRejections;
+            bool hasRejectedCoordinate = false;
             lock (_growUpLock)
             {
                 if (_growUpSentCreate is { } sent && sent.Type == reply.BuildingType)
                 {
                     _growUpRejectedCoords.Add((sent.Type, sent.X, sent.Y));
-                    Log($"The server refused the tile ({sent.X}, {sent.Y}) for {name} " +
-                        $"(error {reply.ErrorCode}); trying the next free tile.", "warn");
+                    hasRejectedCoordinate = true;
+                    if (reply.ErrorCode == CityPlacement.TileRejectedErrorCode)
+                    {
+                        if (_growUpTileRejectionBuildingType != sent.Type)
+                        {
+                            _growUpTileRejectionBuildingType = sent.Type;
+                            _growUpTileRejectionCount = 0;
+                        }
+
+                        tileRejections = ++_growUpTileRejectionCount;
+                        Log($"The server refused the tile ({sent.X}, {sent.Y}) for {name} " +
+                            $"(error {reply.ErrorCode}; rejected tile {tileRejections}/" +
+                            $"{CityPlacement.MaxConsecutiveTileRejections}).", "warn");
+                    }
+                    else
+                    {
+                        _growUpTileRejectionBuildingType = 0;
+                        _growUpTileRejectionCount = 0;
+                        tileRejections = 0;
+                        Log($"The server refused the tile ({sent.X}, {sent.Y}) for {name} " +
+                            $"(error {reply.ErrorCode}); trying the next free tile.", "warn");
+                    }
+
                     _growUpSentCreate = null;
                 }
                 else
                 {
+                    _growUpTileRejectionBuildingType = 0;
+                    _growUpTileRejectionCount = 0;
+                    tileRejections = 0;
                     Log($"The server refused the placement of {name} (error {reply.ErrorCode}).", "warn");
                 }
 
-                failures = ++_growUpCreateFailures;
+                failures = _growUpCreateFailuresByBuilding.GetValueOrDefault(reply.BuildingType) + 1;
+                _growUpCreateFailuresByBuilding[reply.BuildingType] = failures;
             }
 
-            if (failures >= 10)
+            var skipReason = reply.ErrorCode == CityPlacement.ErrorCodeToSkipBuildingForRun
+                ? $"the server returned error {reply.ErrorCode}"
+                : CityPlacement.ShouldSkipAfterTileRejections(reply.ErrorCode, tileRejections)
+                    ? $"{CityPlacement.MaxConsecutiveTileRejections} tile rejections (error {reply.ErrorCode})"
+                    : failures >= CityPlacement.MaxCreateFailuresPerBuilding
+                        ? $"{failures} placement failures (last error {reply.ErrorCode})"
+                        : null;
+            var shouldSkipBuilding = CityPlacement.ShouldSkipBuildingForRun(
+                reply.ErrorCode, tileRejections, failures);
+            if (shouldSkipBuilding)
             {
-                PauseGrowUpTarget(
-                    () => _growUpCityEnabled = false,
-                    $"The server refused to place {name} {failures} times in a row " +
-                    $"(error {reply.ErrorCode}); city upgrades paused instead of retrying forever.",
-                    "error");
+                lock (_growUpLock)
+                    _growUpSkippedBuildingTypes.Add(reply.BuildingType);
+
+                var coordinateNote = hasRejectedCoordinate ? " Rejected coordinates will not be retried." : string.Empty;
+                var message = $"Skipping {name} (#{reply.BuildingType}) for this GrowUP run after {skipReason}. " +
+                              "City upgrades will continue for other eligible buildings; restart GrowUP to retry it." +
+                              coordinateNote;
+                Log(message, "warn");
+                EmitGrowUpState(true, "skipped_building", message,
+                    reply.BuildingType, buildingName: name);
+                ScheduleGrowUp(2);
                 return;
             }
 
@@ -5594,12 +5679,14 @@ internal sealed class BackendService : IDisposable
                 PendingCityUpgrade? accepted;
                 lock (_growUpLock)
                 {
-                    _growUpUpgradeFailures = 0;
                     accepted = _growUpSent is { } pending && CityUpgradeReplyMatches(reply.BuildingId, pending)
                         ? pending
                         : null;
                     if (accepted is { } pendingUpgrade)
+                    {
+                        _growUpUpgradeFailuresByBuilding.Remove(pendingUpgrade.Type);
                         _growUpSent = pendingUpgrade with { AcceptedAt = Monotonic.Now };
+                    }
                 }
 
                 if (accepted is { } upgrade)
@@ -5634,17 +5721,24 @@ internal sealed class BackendService : IDisposable
             }
 
             PendingCityUpgrade? rejected;
-            int failures;
             lock (_growUpLock)
             {
                 rejected = _growUpSent;
                 _growUpSent = null;
-                failures = ++_growUpUpgradeFailures;
             }
             var attempt = rejected is { } sent && CityUpgradeReplyMatches(reply.BuildingId, sent)
                 ? sent
                 : null;
             var refusedType = attempt?.Type ?? ResolveCityUpgradeReplyType(reply.BuildingId);
+            int failures;
+            lock (_growUpLock)
+            {
+                failures = attempt is null
+                    ? 0
+                    : _growUpUpgradeFailuresByBuilding.GetValueOrDefault(refusedType) + 1;
+                if (attempt is not null)
+                    _growUpUpgradeFailuresByBuilding[refusedType] = failures;
+            }
             if (reply.ErrorCode == CityUpgradeFunctionClosedErrorCode)
             {
                 var attemptDetails = attempt is { } refused
@@ -5664,17 +5758,26 @@ internal sealed class BackendService : IDisposable
                 : string.Empty;
             Log($"The server refused the upgrade for {GrowUpBuildingName(refusedType)}" +
                 $"{requestDetails} (error {reply.ErrorCode}).", "warn");
-            if (failures >= 3)
+            if (attempt is not null &&
+                CityGrowthPlanner.ShouldSkipUpgradeForRun(reply.ErrorCode, failures))
             {
-                PauseGrowUpTarget(
-                    () => _growUpCityEnabled = false,
-                    $"The server refused the upgrade {failures} times in a row " +
-                    $"(error {reply.ErrorCode}); city upgrades paused instead of retrying forever.",
-                    "error");
+                var reason = reply.ErrorCode == CityGrowthPlanner.ErrorCodeToSkipUpgradeForRun
+                    ? $"server error {reply.ErrorCode}"
+                    : $"{failures} consecutive upgrade failures (last error {reply.ErrorCode})";
+                lock (_growUpLock)
+                    _growUpSkippedBuildingTypes.Add(refusedType);
+
+                var message = $"Skipping {GrowUpBuildingName(refusedType)} (#{refusedType}) for this GrowUP run " +
+                              $"after {reason}. City upgrades will continue for other eligible buildings; " +
+                              "restart GrowUP to retry it.";
+                Log(message, "warn");
+                EmitGrowUpState(true, "skipped_building", message,
+                    refusedType, buildingName: GrowUpBuildingName(refusedType));
+                ScheduleGrowUp(1);
                 return;
             }
 
-            var retryDelay = Math.Min(120, 15 * (1 << (failures - 1)));
+            var retryDelay = Math.Min(120, 15 * (1 << Math.Max(0, failures - 1)));
             EmitGrowUpState(true, "retrying",
                 $"The server refused the upgrade for {GrowUpBuildingName(refusedType)}" +
                 $"{requestDetails} (error {reply.ErrorCode}); retrying in {FormatGrowDuration((ulong)retryDelay)}.");
@@ -5762,13 +5865,16 @@ internal sealed class BackendService : IDisposable
                 {
                     finished = (sent.Type, sent.Level);
                     _growUpSent = null;
+                    _growUpUpgradeFailuresByBuilding.Remove(building.Type);
                     completed = true;
                 }
 
                 if (_growUpSentCreate is { } created && created.Type == building.Type && building.Level >= 1)
                 {
                     _growUpSentCreate = null;
-                    _growUpCreateFailures = 0;
+                    _growUpCreateFailuresByBuilding.Remove(building.Type);
+                    _growUpTileRejectionBuildingType = 0;
+                    _growUpTileRejectionCount = 0;
                     placed = true;
                 }
             }
@@ -6836,7 +6942,27 @@ internal sealed class BackendService : IDisposable
         /// Asks the game what this account and the receiver already moved today
         /// and which Trading Post level each of them has (0x2A6E).
         /// </summary>
-        private void RequestTransportCapacity(ulong? targetId)
+        private void SendMaximumTransport(ulong? targetId, uint? subType)
+        {
+            var resource = subType ?? Protocol.FoodSubType;
+            if (resource != Protocol.FoodSubType && resource != Protocol.WoodSubType
+                && resource != Protocol.SteelSubType && resource != Protocol.OilSubType)
+            {
+                EmitTransportFailure("bad_resource", targetId ?? 0, "That resource cannot be transported.");
+                return;
+            }
+
+            if (_capacitySendMaximumSubtype is not null)
+            {
+                EmitTransportFailure("capacity_busy", targetId ?? 0,
+                    "A bulk transport capacity check is already in progress for this account.");
+                return;
+            }
+
+            RequestTransportCapacity(targetId, resource);
+        }
+
+        private void RequestTransportCapacity(ulong? targetId, uint? maximumSubtype = null)
         {
             var game = _game;
             if (game is null)
@@ -6853,6 +6979,7 @@ internal sealed class BackendService : IDisposable
 
             RequestCityInfo();
             _capacityQueryTarget = targetId.Value;
+            _capacitySendMaximumSubtype = maximumSubtype;
             try
             {
                 game.Send(Protocol.BuildCarriageCapacityRequest(targetId.Value));
@@ -6860,6 +6987,7 @@ internal sealed class BackendService : IDisposable
             catch (Exception exception) when (exception is IOException or ObjectDisposedException
                                                or SocketException or InvalidOperationException)
             {
+                _capacitySendMaximumSubtype = null;
                 EmitTransportFailure("send_failed", targetId.Value,
                     $"The Trading Post request could not be sent: {exception.Message}");
                 return;
@@ -7073,8 +7201,9 @@ internal sealed class BackendService : IDisposable
                 if (FarmRecallPolicy.RearmsRecalledSlots(planWasRunning, plan.Enabled))
                     _farmRecalledSlots.Clear();
                 _farmVehicleDisabledSlots.Clear();
-                // And a fresh plan restarts the human simulator's clock.
+                // And a fresh plan restarts the return-pause and dispatch-pacing clocks.
                 _farmHumanSimDispatchAt.Clear();
+                _farmNextDispatchAtUtc = DateTime.MinValue;
             }
 
             // Turning the farm (or only Auto Disconnect) off cancels any
@@ -7223,7 +7352,7 @@ internal sealed class BackendService : IDisposable
                     }
                 }
 
-                _farmWake.WaitOne(TimeSpan.FromSeconds(15));
+                _farmWake.WaitOne(TimeSpan.FromSeconds(1));
             }
         }
 
@@ -9185,12 +9314,14 @@ internal sealed class BackendService : IDisposable
                             break;
                         case FarmTargetVerdict.Returned:
                             _farmTargets.Resolve(slot.Index, returned: true, now, EstimateFarmTravelLocked(current));
+                            FarmGlobalNodeClaims.Release(_farmRegionId, current.Target.X, current.Target.Y, Id, slot.Index);
                             ArmHumanSimWait(slot.Index, now);
                             returnedDetail =
                                 "March returned; searching for the next nearest free node.";
                             break;
                         case FarmTargetVerdict.LostNodeGone:
                             _farmTargets.Resolve(slot.Index, returned: false, now, EstimateFarmTravelLocked(current));
+                            FarmGlobalNodeClaims.Release(_farmRegionId, current.Target.X, current.Target.Y, Id, slot.Index);
                             // The march did not return, but the slot is about
                             // to re-dispatch: the human simulator paces it the
                             // same way, on top of the walk-home hold.
@@ -9329,10 +9460,9 @@ internal sealed class BackendService : IDisposable
         /// </summary>
         private void ArmHumanSimWait(int slotIndex, DateTime now)
         {
-            if (_farmPlan is not { HumanSimulate: true })
-                return;
+            var maxSeconds = _farmPlan is { HumanSimulate: true } ? HumanSimWaitMaxSeconds : 20;
             _farmHumanSimDispatchAt[slotIndex] = now.AddSeconds(
-                Random.Shared.Next(HumanSimWaitMinSeconds, HumanSimWaitMaxSeconds + 1));
+                Random.Shared.Next(HumanSimWaitMinSeconds, maxSeconds + 1));
         }
 
         private void DispatchFarmSlot(GameClient game, AutoFarmSlotPayload slot)
@@ -9353,10 +9483,11 @@ internal sealed class BackendService : IDisposable
                 techSnapshot = new Dictionary<uint, uint>(_techLevels);
             }
             bool ScienceUnlocked(WorldEntity node) =>
-                !techKnown
-                || node.ResourceConfigId is not uint configId
-                || FarmCatalog.NodeByConfigId(configId) is not { RequestScience: > 0 } definition
-                || techSnapshot.GetValueOrDefault(definition.RequestScience) > 0;
+                !FarmGlobalNodeClaims.IsClaimed(regionId, node.X, node.Y, Id, slot.Index, DateTime.UtcNow) &&
+                (!techKnown
+                 || node.ResourceConfigId is not uint configId
+                 || FarmCatalog.NodeByConfigId(configId) is not { RequestScience: > 0 } definition
+                 || techSnapshot.GetValueOrDefault(definition.RequestScience) > 0);
             lock (_farmLock)
             {
                 castleX = _farmCastleX;
@@ -9365,6 +9496,13 @@ internal sealed class BackendService : IDisposable
                 if (regionId == 0 || !_farmHasCastlePosition)
                     return;
                 var now = DateTime.UtcNow;
+                if (_farmNextDispatchAtUtc > now)
+                {
+                    if (ShouldReportFarmIssue(slot.Index))
+                        EmitAutoFarmStatus("human_wait", slot,
+                            detail: $"next squad dispatch ≈ {_farmNextDispatchAtUtc.ToLocalTime():HH:mm:ss}");
+                    return;
+                }
                 if (_farmTargets.IsCoolingDown(slot.Index, now))
                 {
                     if (ShouldReportFarmIssue(slot.Index))
@@ -9380,11 +9518,10 @@ internal sealed class BackendService : IDisposable
                     return;
                 }
 
-                // The human simulator: after a march returns, the next dispatch
-                // waits a random 5–30 s so the account's rhythm looks like a
-                // person playing. The wait rides on top of the walk-home hold.
-                if (_farmPlan is { HumanSimulate: true } &&
-                    _farmHumanSimDispatchAt.TryGetValue(slot.Index, out var humanDispatchAt) &&
+                // After a march returns, leave a randomized 10–20 s pause,
+                // extended to as much as 60 s when Human Simulator is enabled.
+                // The wait rides on top of the walk-home hold.
+                if (_farmHumanSimDispatchAt.TryGetValue(slot.Index, out var humanDispatchAt) &&
                     now < humanDispatchAt)
                 {
                     if (ShouldReportFarmIssue(slot.Index))
@@ -9435,7 +9572,8 @@ internal sealed class BackendService : IDisposable
                     }
                 }
 
-                var used = _farmTargets.ExcludedIds(now);
+                var used = new HashSet<ulong>(_farmTargets.ExcludedIds(now));
+                used.UnionWith(FarmGlobalNodeClaims.ExcludedIds(regionId, Id, slot.Index, now));
                 // Level 0: the nearest node of the chosen resource type wins,
                 // whatever level the game spawned it at (levels 1-7 exist).
                 // Nodes whose RequestScience technology is not researched
@@ -9637,6 +9775,9 @@ internal sealed class BackendService : IDisposable
                 {
                     if (_farmTargets.Contains(slot.Index))
                         return;
+                    if (!FarmGlobalNodeClaims.TryClaim(regionId, target.EntityId, target.X, target.Y, Id, slot.Index,
+                            DateTime.UtcNow + FarmInitialClaimLease))
+                        return;
                     farmTarget = _farmTargets.Begin(slot.Index, target.EntityId, dispatchedSlot, target, DateTime.UtcNow);
                 }
 
@@ -9719,6 +9860,7 @@ internal sealed class BackendService : IDisposable
                                 heroBusy ? FarmTargetLedger.HeroBusyRetryFloor : null,
                                 vehicleEquip ? TimeSpan.FromSeconds(2)
                                     : armyBusy ? TimeSpan.FromSeconds(25) : null);
+                            FarmGlobalNodeClaims.Release(regionId, target.X, target.Y, Id, slot.Index);
                             var classes = _farmTargets.ServerErrorClasses(slot.Index);
                             detail = heroBusy
                                 ? $"One of this slot's heroes is already leading another march; recall it or pick a different hero. Retry in {(int)delay.TotalSeconds}s."
@@ -9761,10 +9903,12 @@ internal sealed class BackendService : IDisposable
                                 _farmMarchSpeed = priorSpeed;
                         }
                         var gatherSeconds = EstimateFarmGatherSeconds(dispatchedSlot, target);
+                        var busyUntil = EstimateMarchBusyUntilLocked(sentAt, gatherSeconds, target.X, target.Y);
                         _farmMarchBusy[slot.Index] = (
                             reply.MarchEntityId, target.EntityId, target.X, target.Y, sentAt,
-                            EstimateMarchBusyUntilLocked(sentAt, gatherSeconds, target.X, target.Y),
-                            gatherSeconds, reply.MarchIndex);
+                            busyUntil, gatherSeconds, reply.MarchIndex);
+                        _farmNextDispatchAtUtc = sentAt.AddSeconds(Random.Shared.Next(10, 21));
+                        FarmGlobalNodeClaims.Extend(regionId, target.X, target.Y, Id, slot.Index, busyUntil);
                     }
 
                     EmitAutoFarmStatus("sent", dispatchedSlot, target);
@@ -9773,6 +9917,7 @@ internal sealed class BackendService : IDisposable
                 {
                     lock (_farmLock)
                         _farmTargets.Remove(slot.Index);
+                    FarmGlobalNodeClaims.Release(regionId, target.X, target.Y, Id, slot.Index);
                     throw;
                 }
             }
@@ -9925,6 +10070,7 @@ internal sealed class BackendService : IDisposable
                         if (machine is not null)
                         {
                             _farmTargets.Resolve(machine.Slot.Index, returned: true, DateTime.UtcNow, EstimateFarmTravelLocked(machine));
+                            FarmGlobalNodeClaims.Release(_farmRegionId, machine.Target.X, machine.Target.Y, Id, machine.Slot.Index);
                             ArmHumanSimWait(machine.Slot.Index, DateTime.UtcNow);
                         }
                         _farmTargets.ClearSlotCooldown(slotIndex);
@@ -10005,7 +10151,7 @@ internal sealed class BackendService : IDisposable
         /// the troops come home on the server's schedule, and a fresh Start
         /// re-arms the slots as usual.
         /// </summary>
-        private void RecallAllFarmMarchesOnStop()
+        private void RecallAllFarmMarchesOnStop(bool fromStop = true)
         {
             List<(int SlotIndex, ulong MarchIndex)> recalls;
             ulong regionId;
@@ -10058,8 +10204,9 @@ internal sealed class BackendService : IDisposable
                 }
             }
 
-            Log($"Auto Farm stopped: recall ordered for {sent} of {recalls.Count} marching slot(s); " +
-                "the troops are on their way home (not waited for).", "info");
+            Log(fromStop
+                ? $"Auto Farm stopped: recall ordered for {sent} of {recalls.Count} marching slot(s); the troops are on their way home (not waited for)."
+                : $"Recall all: return ordered for {sent} of {recalls.Count} tracked farm march(es).", "info");
             EmitAutoFarmState();
         }
 
@@ -10446,10 +10593,17 @@ internal sealed class BackendService : IDisposable
             }
             catch (ProtocolError exception)
             {
+                var pendingSubtype = _capacitySendMaximumSubtype;
+                _capacitySendMaximumSubtype = null;
                 Log($"Could not decode the Trading Post limits: {exception.Message}", "warn");
+                if (pendingSubtype is not null)
+                    EmitTransportFailure("capacity_decode_failed", _capacityQueryTarget,
+                        "The game returned unreadable Trading Post limits; no resources were sent.");
                 return;
             }
 
+            var maximumSubtype = _capacitySendMaximumSubtype;
+            _capacitySendMaximumSubtype = null;
             var entries = new JsonArray();
             foreach (var entry in reply.Entries)
             {
@@ -10481,6 +10635,75 @@ internal sealed class BackendService : IDisposable
                 ["target_id"] = JsonValue.Create(_capacityQueryTarget),
                 ["entries"] = entries
             });
+
+            if (maximumSubtype is { } resource)
+                SendMaximumTransportFromReply(reply, selfId, _capacityQueryTarget, resource);
+        }
+
+        private void SendMaximumTransportFromReply(
+            CarriageCapacityReply reply, ulong selfId, ulong targetId, uint subType)
+        {
+            if (reply.ErrorCode != 0)
+            {
+                EmitTransportFailure("capacity_rejected", targetId,
+                    $"The game rejected the Trading Post limit check (error {reply.ErrorCode}); no resources were sent.");
+                return;
+            }
+
+            if (selfId == 0 || targetId == 0 || selfId == targetId)
+            {
+                EmitTransportFailure("self_target", targetId,
+                    "A valid receiver other than this account is required.");
+                return;
+            }
+
+            var sender = reply.Entries.FirstOrDefault(entry => entry.PlayerId == selfId);
+            var receiver = reply.Entries.FirstOrDefault(entry => entry.PlayerId == targetId);
+            if (sender is null || receiver is null)
+            {
+                EmitTransportFailure("capacity_missing", targetId,
+                    "The game did not report both accounts' Trading Post limits; no resources were sent.");
+                return;
+            }
+
+            var senderLimits = TradingPostLevels.Find(sender.TradingPostLevel);
+            var receiverLimits = TradingPostLevels.Find(receiver.TradingPostLevel);
+            if (senderLimits is null || receiverLimits is null || senderLimits.TradingLoad == 0)
+            {
+                EmitTransportFailure("no_trading_post", targetId,
+                    "The sender or receiver has no usable Trading Post capacity.");
+                return;
+            }
+
+            PlayerBaseInfo? player;
+            lock (_playerLock)
+                player = _playerBase;
+            if (player is null)
+            {
+                EmitTransportFailure("city_unknown", targetId,
+                    "This account's resource balance is not known yet; no resources were sent.");
+                return;
+            }
+
+            var balance = subType == Protocol.FoodSubType ? player.Food :
+                subType == Protocol.WoodSubType ? player.Wood :
+                subType == Protocol.SteelSubType ? player.Steel : player.Oil;
+            var senderRemaining = senderLimits.DeliveryLoad > sender.SentToday
+                ? senderLimits.DeliveryLoad - sender.SentToday
+                : 0;
+            var receiverRemaining = receiverLimits.ReceivingLoad > receiver.ReceivedToday
+                ? receiverLimits.ReceivingLoad - receiver.ReceivedToday
+                : 0;
+            var amount = Math.Min(balance,
+                Math.Min(senderLimits.TradingLoad, Math.Min(senderRemaining, receiverRemaining)));
+            if (amount == 0)
+            {
+                EmitTransportFailure("no_capacity", targetId,
+                    "No resources can be sent within the available balance and remaining daily limits.");
+                return;
+            }
+
+            SendTransport(targetId, subType, amount);
         }
 
         private void HandleTransportCreateReply(byte[] body)

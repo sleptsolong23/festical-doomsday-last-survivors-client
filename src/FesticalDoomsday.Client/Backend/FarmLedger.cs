@@ -709,6 +709,79 @@ public static class FarmMarchGeometry
         Math.Max(Math.Abs(ax - bx), Math.Abs(ay - by));
 }
 
+/// <summary>Process-wide reservations prevent separate accounts from choosing the same resource node.</summary>
+public static class FarmGlobalNodeClaims
+{
+    private sealed record Claim(ulong EntityId, string Owner, int SlotIndex, DateTime ExpiresUtc);
+
+    private static readonly object Gate = new();
+    private static readonly Dictionary<(ulong RegionId, long X, long Y), Claim> Claims = new();
+
+    public static bool TryClaim(ulong regionId, ulong entityId, long x, long y, string owner, int slotIndex, DateTime expiresUtc)
+    {
+        if (regionId == 0 || entityId == 0 || string.IsNullOrWhiteSpace(owner))
+            return false;
+
+        lock (Gate)
+        {
+            var key = (regionId, x, y);
+            if (Claims.TryGetValue(key, out var current) && current.ExpiresUtc > DateTime.UtcNow)
+                return current.Owner == owner && current.SlotIndex == slotIndex;
+            Claims[key] = new Claim(entityId, owner, slotIndex, expiresUtc);
+            return true;
+        }
+    }
+
+    public static IReadOnlySet<ulong> ExcludedIds(ulong regionId, string owner, int slotIndex, DateTime now)
+    {
+        lock (Gate)
+        {
+            RemoveExpired(now);
+            return Claims
+                .Where(pair => pair.Key.RegionId == regionId &&
+                               (pair.Value.Owner != owner || pair.Value.SlotIndex != slotIndex))
+                .Select(pair => pair.Value.EntityId)
+                .ToHashSet();
+        }
+    }
+
+    public static bool IsClaimed(ulong regionId, long x, long y, string owner, int slotIndex, DateTime now)
+    {
+        lock (Gate)
+        {
+            RemoveExpired(now);
+            return Claims.TryGetValue((regionId, x, y), out var current) &&
+                   (current.Owner != owner || current.SlotIndex != slotIndex);
+        }
+    }
+
+    public static void Extend(ulong regionId, long x, long y, string owner, int slotIndex, DateTime expiresUtc)
+    {
+        lock (Gate)
+        {
+            var key = (regionId, x, y);
+            if (Claims.TryGetValue(key, out var current) && current.Owner == owner && current.SlotIndex == slotIndex)
+                Claims[key] = current with { ExpiresUtc = expiresUtc };
+        }
+    }
+
+    public static void Release(ulong regionId, long x, long y, string owner, int slotIndex)
+    {
+        lock (Gate)
+        {
+            var key = (regionId, x, y);
+            if (Claims.TryGetValue(key, out var current) && current.Owner == owner && current.SlotIndex == slotIndex)
+                Claims.Remove(key);
+        }
+    }
+
+    private static void RemoveExpired(DateTime now)
+    {
+        foreach (var expired in Claims.Where(pair => pair.Value.ExpiresUtc <= now).Select(pair => pair.Key).ToArray())
+            Claims.Remove(expired);
+    }
+}
+
 /// <summary>Whether a re-applied plan may send the recalled slots out again.</summary>
 public static class FarmRecallPolicy
 {

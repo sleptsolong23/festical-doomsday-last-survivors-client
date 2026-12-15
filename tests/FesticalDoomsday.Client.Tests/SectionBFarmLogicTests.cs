@@ -28,6 +28,26 @@ public class SectionBFarmLogicTests
     }
 
     [Fact]
+    public void FarmGlobalNodeClaims_ExcludeNodesReservedByOtherAccountsAndReleaseThem()
+    {
+        var regionId = (ulong)Random.Shared.NextInt64(1, long.MaxValue);
+        var entityId = (ulong)Random.Shared.NextInt64(1, long.MaxValue);
+        var expiry = DateTime.UtcNow.AddMinutes(10);
+
+        Assert.True(FarmGlobalNodeClaims.TryClaim(regionId, entityId, 120, 240, "account-one", 0, expiry));
+        Assert.Contains(entityId, FarmGlobalNodeClaims.ExcludedIds(regionId, "account-two", 0, DateTime.UtcNow));
+        Assert.Contains(entityId, FarmGlobalNodeClaims.ExcludedIds(regionId, "account-one", 1, DateTime.UtcNow));
+        Assert.DoesNotContain(entityId, FarmGlobalNodeClaims.ExcludedIds(regionId, "account-one", 0, DateTime.UtcNow));
+        Assert.True(FarmGlobalNodeClaims.IsClaimed(regionId, 120, 240, "account-two", 0, DateTime.UtcNow));
+        Assert.False(FarmGlobalNodeClaims.TryClaim(regionId, entityId ^ 1, 120, 240, "account-two", 0, expiry));
+
+        FarmGlobalNodeClaims.Release(regionId, 120, 240, "account-one", 0);
+
+        Assert.DoesNotContain(entityId, FarmGlobalNodeClaims.ExcludedIds(regionId, "account-two", 0, DateTime.UtcNow));
+        Assert.False(FarmGlobalNodeClaims.IsClaimed(regionId, 120, 240, "account-two", 0, DateTime.UtcNow));
+    }
+
+    [Fact]
     public void ClearTargets_AlsoClearsServerErrorLadders()
     {
         var ledger = new FarmTargetLedger();

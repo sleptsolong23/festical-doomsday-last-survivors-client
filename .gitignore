@@ -2,7 +2,13 @@
 bin/
 obj/
 publish/
+/publish-win/
+/publish-linux/
+/publish-linux.rar
 artifacts/
+TestResults/
+*.tmp
+*.temp
 
 # IDE
 .vs/

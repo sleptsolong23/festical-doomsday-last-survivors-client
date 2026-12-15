@@ -324,6 +324,16 @@ public class GrowUpTests
         Assert.NotEqual(first, second);
     }
 
+    [Fact]
+    public void CityPlacement_SkipsOnlyRejectedBuildingForCurrentRun()
+    {
+        Assert.False(CityPlacement.ShouldSkipBuildingForRun(5201, 4, 4));
+        Assert.True(CityPlacement.ShouldSkipBuildingForRun(5201, 5, 5));
+        Assert.True(CityPlacement.ShouldSkipBuildingForRun(5203, 0, 1));
+        Assert.False(CityPlacement.ShouldSkipBuildingForRun(5300, 0, 9));
+        Assert.True(CityPlacement.ShouldSkipBuildingForRun(5300, 0, 10));
+    }
+
     private static ScienceCatalog SampleScienceCatalog() => new(
         1001,
         [

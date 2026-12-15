@@ -509,7 +509,8 @@ public partial class GrowUpWindow : Window
             : null;
 
     private static ulong GetUlong(JsonElement element, string name) =>
-        element.TryGetProperty(name, out var value) && value.TryGetUInt64(out var number) ? number : 0;
+        element.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.Number &&
+        value.TryGetUInt64(out var number) ? number : 0;
 
     private static bool GetBoolean(JsonElement element, string name) =>
         element.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.True;

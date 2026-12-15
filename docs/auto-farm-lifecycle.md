@@ -150,17 +150,20 @@ what the plan hopes to send.
    subtracts from what the others may pick, and the card's slider stops at what
    is still free. The dispatch-time reservation check stays as the last guard.
 3. A slot participates only when its composition is complete (hero + troop +
-   count); untouched slots are skipped silently instead of raising errors, and
-   the panel's single Start Farm button saves the plan and applies it in one
-   click.
-4. Two panel switches ride with the plan: **Human Simulator** — after every
-   return the next dispatch waits a random 5–30 s (`human_simulate`), on top of
-   the walk-home hold, so the account's rhythm looks like a person playing —
-   and **Developer Mode** (`developer_mode`) — the cards show every march event
-   (dispatch, arrival, home, rejections, the human-sim pause); with it off the
-   participating slots stay on a calm "Gathering" chip and never churn, while
-   the console log keeps everything. The account card's AUTO FARM button lights
-   up green (its `active` style) while the backend runs the enabled plan.
+   count); untouched slots are skipped silently instead of raising errors. The
+   panel's Auto-fill button chooses the highest-level available heroes and fills
+   each enabled march up to its capacity from the account's reported troop
+   stacks. Save stores that formation; it does not start the farm by itself.
+4. Successful dispatches on one account are paced by a random 10–20 s delay.
+   After a march returns, its next dispatch waits 10–20 s, or 10–60 s when
+   **Return pause** (`human_simulate`) is enabled, in addition to the walk-home
+   hold.   Active resource-node reservations are shared by map coordinates across
+   account sessions in this client, so a second account does not select a tile
+   already claimed by another account even if its entity ID differs. **Developer Mode** (`developer_mode`) shows every march
+   event (dispatch, arrival, home, rejections and pauses); with it off, slots
+   keep a calm "Gathering" chip while the console retains the detailed log.
+   The toolbar's Stop & Recall Farm button stops refill and orders all tracked
+   farm marches on connected accounts to return; it does not stop non-farm marches.
 
 ## Hero portraits
 
